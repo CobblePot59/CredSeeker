@@ -1,3 +1,4 @@
 pywin32
 PythonForWindows
 pycryptodome
+pyasn1

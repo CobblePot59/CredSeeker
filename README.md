@@ -22,8 +22,8 @@ CredSeeker extracts passwords and credentials from the following sources:
 
 | Application    | Version | Status |
 |----------------|---------|--------|
-| Firefox        | 148  | ✅ Tested |
-| Thunderbird    | 148  | ✅ Tested |
+| Firefox        | 162  | ✅ Tested |
+| Thunderbird    | 162  | ✅ Tested |
 | Chrome         | 145     | ✅ Tested |
 | Edge (Chromium)| 141     | ✅ Tested |
 
@@ -36,6 +36,7 @@ CredSeeker extracts passwords and credentials from the following sources:
   - pywin32
   - PythonForWindows (for LSASS impersonation)
   - pycryptodome
+  - pyasn1
 
 ## 🛠️ Installation
 
@@ -59,7 +60,9 @@ CredSeeker extracts passwords and credentials from the following sources:
 ### Decryption Methods
 - **Chrome/Edge:**
   - Passwords: DPAPI + AES-GCM (v10/v20)
-- **Firefox/Thunderbird:**
+- **Firefox:**
+  - `logins.db` (`loginsL` and `loginsM`): JWE AES-256-GCM, key from `key4.db` (CKA_ID `A5005A`)
+- **Thunderbird:**
   - NSS (Network Security Services)
   - Decrypting `logins.json` and `key4.db` files
 
@@ -84,4 +87,3 @@ CredSeeker extracts passwords and credentials from the following sources:
 - [DPAPI Documentation](https://docs.microsoft.com/en-us/windows/win32/api/dpapi/)
 - [Chrome Password Storage](https://chromium.googlesource.com/chromium/src/+/main/components/os_crypt/)
 - [Firefox Password Storage](https://firefox-source-docs.mozilla.org/security/nss/index.html)
-

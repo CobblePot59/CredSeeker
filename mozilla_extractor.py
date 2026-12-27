@@ -1,12 +1,21 @@
 import ctypes as ct
+import hashlib
+import hmac
 import json
 import os
 import sqlite3
 import sys
-from base64 import b64decode
+from base64 import b64decode, urlsafe_b64decode
 from configparser import ConfigParser
 
+from Crypto.Cipher import AES, DES3
+from pyasn1.codec.der.decoder import decode as der_decode
+
 DEFAULT_ENCODING = "utf-8"
+
+OID_PBES2 = "1.2.840.113549.1.5.13"
+OID_PBE_3DES = "1.2.840.113549.1.12.5.1.3"
+CKA_ID_LOGINS_GCM = bytes.fromhex("A5005A")
 
 class c_char_p_fromstr(ct.c_char_p):
     """ctypes char_p override that handles encoding str to bytes"""
@@ -104,6 +113,131 @@ class NSSProxy:
         except:
             return None
 
+class PrimaryPasswordError(Exception):
+    pass
+
+def _sha1(data):
+    return hashlib.sha1(data).digest()
+
+def _b64url(data):
+    return urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+def _unpad_pkcs7(data):
+    pad = data[-1]
+    if 1 <= pad <= 16 and data[-pad:] == bytes([pad]) * pad:
+        return data[:-pad]
+    return data
+
+def _decrypt_pbe(decoded, password, global_salt):
+    algo = str(decoded[0][0])
+    if algo == OID_PBES2:
+        params = decoded[0][1][0][1]
+        entry_salt = params[0].asOctets()
+        iterations = int(params[1])
+        key_len = int(params[2])
+        key = hashlib.pbkdf2_hmac(
+            "sha256", _sha1(global_salt + password), entry_salt, iterations, dklen=key_len
+        )
+        iv = b"\x04\x0e" + decoded[0][1][1][1].asOctets()
+        ciphertext = decoded[1].asOctets()
+        return AES.new(key, AES.MODE_CBC, iv).decrypt(ciphertext)
+
+    if algo == OID_PBE_3DES:
+        entry_salt = decoded[0][1][0].asOctets()
+        ciphertext = decoded[1].asOctets()
+        hp = _sha1(global_salt + password)
+        pes = entry_salt + b"\x00" * (20 - len(entry_salt))
+        chp = _sha1(hp + entry_salt)
+        k1 = hmac.new(chp, pes + entry_salt, hashlib.sha1).digest()
+        tk = hmac.new(chp, pes, hashlib.sha1).digest()
+        k2 = hmac.new(chp, tk + entry_salt, hashlib.sha1).digest()
+        k = k1 + k2
+        iv, key = k[-8:], k[:24]
+        return DES3.new(key, DES3.MODE_CBC, iv).decrypt(ciphertext)
+
+    raise PrimaryPasswordError(f"Unknown NSS PBE scheme: {algo}")
+
+def load_gcm_key(profile_dir):
+    key4 = os.path.join(profile_dir, "key4.db")
+    con = sqlite3.connect(f"file:{key4}?mode=ro", uri=True)
+    try:
+        cur = con.cursor()
+        global_salt, item2 = cur.execute(
+            "SELECT item1, item2 FROM metaData WHERE id = 'password'"
+        ).fetchone()
+        check = _decrypt_pbe(der_decode(item2)[0], b"", global_salt)
+        if not check.startswith(b"password-check"):
+            raise PrimaryPasswordError("Primary password is set or key4.db is invalid")
+        row = cur.execute(
+            "SELECT a11 FROM nssPrivate WHERE a102 = ?", (CKA_ID_LOGINS_GCM,)
+        ).fetchone()
+        if row is None:
+            raise LookupError("No A5005A key in key4.db")
+        raw = _decrypt_pbe(der_decode(row[0])[0], b"", global_salt)
+    finally:
+        con.close()
+    return _unpad_pkcs7(raw)
+
+def decrypt_secfields(gcm_key, sec_fields):
+    header, _enc_key, iv, ciphertext, tag = sec_fields.split(".")
+    cipher = AES.new(gcm_key, AES.MODE_GCM, nonce=_b64url(iv))
+    cipher.update(header.encode("ascii"))
+    plaintext = cipher.decrypt_and_verify(_b64url(ciphertext), _b64url(tag))
+    return json.loads(plaintext)
+
+def read_logins(profile_dir, gcm_key):
+    db = os.path.join(profile_dir, "logins.db")
+    results, seen = [], set()
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        cur = con.cursor()
+        for table in ("loginsL", "loginsM"):
+            deleted_filter = " WHERE is_deleted = 0" if table == "loginsL" else ""
+            rows = cur.execute(
+                f"SELECT guid, origin, secFields FROM {table}{deleted_filter}"
+            ).fetchall()
+            for guid, origin, sec in rows:
+                if guid in seen:
+                    continue
+                seen.add(guid)
+                entry = {"origin": origin}
+                try:
+                    fields = decrypt_secfields(gcm_key, sec)
+                    entry["username"] = fields.get("u", "")
+                    entry["password"] = fields.get("p", "")
+                except Exception as exc:
+                    entry["error"] = str(exc)
+                results.append(entry)
+    finally:
+        con.close()
+    return results
+
+def _extract_logins_db(profile_path):
+    results = []
+    seen_entries = set()
+    try:
+        gcm_key = load_gcm_key(profile_path)
+        for login in read_logins(profile_path, gcm_key):
+            if "error" in login:
+                continue
+            username = login.get("username", "")
+            password = login.get("password", "")
+            if not username or not password:
+                continue
+            entry_id = f"{login['origin']}|{username}|{password}"
+            if entry_id in seen_entries:
+                continue
+            seen_entries.add(entry_id)
+            results.append({
+                'browser': 'Firefox',
+                'url': login['origin'],
+                'username': username,
+                'password': password
+            })
+    except Exception:
+        pass
+    return results
+
 class CredentialsManager:
     def __init__(self, profile):
         self.json_db = os.path.join(profile, "logins.json")
@@ -179,6 +313,9 @@ def extract_from_profile(profile_path, app_name):
     """Extract passwords from a single Mozilla profile"""
     results = []
     seen_entries = set()  # To avoid duplicates
+
+    if app_name.lower() == 'firefox' and os.path.isfile(os.path.join(profile_path, "logins.db")):
+        return _extract_logins_db(profile_path)
     
     try:
         nss = NSSProxy()
